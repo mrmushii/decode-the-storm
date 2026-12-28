@@ -72,6 +72,7 @@ class Tour(NamedTuple):
     hub: dict | None  # where the tour ends (None: airborne when the game ends)
     wait: int  # ticks of charging needed before departure
     via: dict | None = None  # hub to fly to first, when loading elsewhere
+    recon_zone: dict | None = None  # recon zone to sweep before returning to hub
 
 
 def _inside(x: float, y: float, circles: list) -> bool:
@@ -513,6 +514,10 @@ class SkyFleetController:
         self.max_ticks = int(config["max_ticks"])
         self.seen: dict[str, float] = {}
         self._surge_starts: dict[str, int] = {}
+        self.recon_init: dict[str, dict] = {
+            rz["id"]: dict(rz) for rz in config.get("initial_recon_zones", [])
+        }
+        self.recon_scanned: set[str] = set()
         self.effort = 0
 
     # ---- scoring -------------------------------------------------------------
@@ -543,8 +548,31 @@ class SkyFleetController:
             for o in state["orders"]
         }
         # Scale from raw reward to scenario points: ~160 orders per map, prior mean 260.
-        mean = (sum(self.seen.values()) + 20 * 260.0) / (len(self.seen) + 20)
-        self.scale = 1.0 / (mean * 160.0)
+        self.mean_order_val = (sum(self.seen.values()) + 20 * 260.0) / (len(self.seen) + 20)
+        self.scale = 1.0 / (self.mean_order_val * 160.0)
+
+        # Track active and soon-to-activate unscanned recon zones.
+        active_ids = {z["id"] for z in state.get("recon_zones", [])}
+        for zid, rz in self.recon_init.items():
+            if rz["active_tick"] <= self.tick <= rz["expire_tick"] and zid not in active_ids:
+                self.recon_scanned.add(zid)
+        self.target_recons: list[dict] = []
+        if self.left > 22:
+            seen_rz: set[str] = set()
+            for rz in state.get("recon_zones", []):
+                if not rz.get("scanned", False) and rz["expire_tick"] >= self.tick + 3:
+                    self.target_recons.append(rz)
+                    seen_rz.add(rz["id"])
+            for zid, rz in self.recon_init.items():
+                if zid not in seen_rz and zid not in self.recon_scanned:
+                    if 0 < rz["active_tick"] - self.tick <= 12 and rz["expire_tick"] >= self.tick + 3:
+                        self.target_recons.append(rz)
+        self.has_live_scout = any(not d["crashed"] and d["drone_class"] == "SCOUT" for d in state["drones"])
+
+    def _recon_value(self, rz: dict) -> float:
+        n_hid = max(1, int(rz.get("hidden_order_count", 6)))
+        # Hidden orders are disproportionately CRITICAL/URGENT; unlocking them early boosts Val + SLA + Early.
+        return n_hid * 0.65 * 700.0 * (self.mean_order_val * 1.45) * self.scale
 
     def _value(self, o: dict, k: int, load_k: int) -> float:
         """Scenario points for delivering `o` k ticks from now."""
@@ -730,15 +758,72 @@ class SkyFleetController:
                 eval_end(h, leg)
         return best
 
-    def _best_job(self, d: dict, dock: dict | None, carried: list[dict], pools: dict[str, list[dict]]) -> Tour | None:
-        """Best tour from this hub, or from another hub after flying there empty."""
+    def _best_recon_job(self, d: dict, dock: dict | None, claimed_recons: set[str]) -> Tour | None:
+        """Dedicated low-cost sweep to graze an unscanned recon zone's center with sensor_radius."""
+        if not self.target_recons:
+            return None
+        cls = d["drone_class"]
+        if self.has_live_scout and cls != "SCOUT":
+            return None
+        reach = max(10.0, float(d["sensor_radius"]) - 4.0)
+        best: Tour | None = None
+        for rz in self.target_recons:
+            if rz["id"] in claimed_recons:
+                continue
+            leg1 = self.fc.fly(cls, d["x"], d["y"], 0, rz["x"], rz["y"], reach)
+            if leg1 is None or leg1.ticks >= self.left:
+                continue
+            arr_t = self.tick + leg1.ticks
+            if arr_t > rz["expire_tick"]:
+                continue
+            wait_act = max(0, rz["active_tick"] - arr_t)
+            if wait_act > 0 and dock is None:
+                continue
+            val = self._recon_value(rz)
+            # Pick cheapest safe return hub after grazing the recon sensor rim.
+            for h in self.hubs:
+                leg2 = self.fc.fly(cls, leg1.x, leg1.y, leg1.ticks + wait_act, h["x"], h["y"], HUB_DOCK_RADIUS)
+                if leg2 is None:
+                    continue
+                used = leg1.energy + leg2.energy
+                end_k = wait_act + leg1.ticks + leg2.ticks
+                if end_k > self.left:
+                    continue
+                need = used + self._reserve(used, leg1.ticks + leg2.ticks)
+                wait = wait_act
+                if need > d["battery"]:
+                    if dock is None or need > d["max_battery"]:
+                        continue
+                    wait = max(wait_act, self._wait_for(dock, 0, need - d["battery"]))
+                if self.tick + wait + leg1.ticks > rz["expire_tick"]:
+                    continue
+                busy = (leg1.ticks + leg2.ticks + wait) + used / CHARGE_RATE_PER_TICK * min(
+                    1.0, max(0, self.left - (wait + leg1.ticks + leg2.ticks)) / 30.0
+                )
+                score = (val - self.price * busy - self.p["energy_price"] * used
+                         - NFZ_HIT_POINTS * (leg1.hits + leg2.hits))
+                if wait + leg1.ticks + leg2.ticks < self.left - 12:
+                    score += self.pull[h["id"]]
+                if best is None or score > best.score:
+                    best = Tour(score, (), h, wait, via=None, recon_zone=rz)
+        return best if best is not None and best.score > 0.0 else None
+
+    def _best_job(self, d: dict, dock: dict | None, carried: list[dict], pools: dict[str, list[dict]],
+                  claimed_recons: set[str] | None = None) -> Tour | None:
+        """Best tour from this hub, from another hub, or sweeping an active recon zone."""
         best = None
         cap = d["max_payload"] + 1e-6
         if dock is not None:
             best = self._best_tour(d, d["x"], d["y"], 0, d["battery"], carried, pools[dock["id"]], dock,
                                    3 if self.thrifty else self.p["beam"])
-            if carried or (best and best.stops and best.wait == 0 and best.score > 4.0):
+            if carried:
                 return best
+        if not carried and self.target_recons:
+            rjob = self._best_recon_job(d, dock, claimed_recons or set())
+            if rjob is not None and (best is None or not best.stops or rjob.score > best.score):
+                best = rjob
+        if best and (best.stops or best.recon_zone is not None) and best.wait == 0 and best.score > 4.0:
+            return best
         for h in self.hubs:
             if h is dock or not any(o["weight"] <= cap for o in pools[h["id"]]):
                 continue
@@ -756,9 +841,9 @@ class SkyFleetController:
                 continue
             score = (tour.score - self.price * (leg.ticks + leg.energy / CHARGE_RATE_PER_TICK)
                      - self.p["energy_price"] * leg.energy - NFZ_HIT_POINTS * leg.hits)
-            if best is None or not best.stops or score > best.score:
+            if best is None or (not best.stops and best.recon_zone is None) or score > best.score:
                 best = tour._replace(score=score, via=h)
-        return best if best and best.stops and best.score > 0.0 else None
+        return best if best and (best.stops or best.recon_zone is not None) and best.score > 0.0 else None
 
     # ---- per-tick control ------------------------------------------------------
 
@@ -789,6 +874,7 @@ class SkyFleetController:
                 free.append((d, dock, carried))
 
         # Hand out tours best-first; deduplicate identical idle docked drones and only re-plan conflicts.
+        claimed_recons: set[str] = set()
         jobs: dict[str, Tour | None] = {}
         memo_jobs: dict[tuple, Tour | None] = {}
         for d, dock, carried in free:
@@ -796,7 +882,7 @@ class SkyFleetController:
             if mkey is not None and mkey in memo_jobs:
                 jobs[d["id"]] = memo_jobs[mkey]
             else:
-                j = self._best_job(d, dock, carried, pools)
+                j = self._best_job(d, dock, carried, pools, claimed_recons)
                 jobs[d["id"]] = j
                 if mkey is not None:
                     memo_jobs[mkey] = j
@@ -809,17 +895,25 @@ class SkyFleetController:
             if job is None:
                 continue
             taken = {o["id"] for o in job.stops}
-            for hid in pools:
-                pools[hid] = [o for o in pools[hid] if o["id"] not in taken]
+            taken_rz = job.recon_zone["id"] if job.recon_zone is not None else None
+            if taken_rz is not None:
+                claimed_recons.add(taken_rz)
+            if taken:
+                for hid in pools:
+                    pools[hid] = [o for o in pools[hid] if o["id"] not in taken]
             memo_re: dict[tuple, Tour | None] = {}
             for other, odock, ocarried in free:
                 ojob = jobs[other["id"]]
-                if ojob and any(o["id"] in taken for o in ojob.stops):
+                conflict = bool(ojob and (
+                    (taken and any(o["id"] in taken for o in ojob.stops))
+                    or (taken_rz is not None and ojob.recon_zone is not None and ojob.recon_zone["id"] == taken_rz)
+                ))
+                if conflict:
                     mkey = (other["drone_class"], odock["id"], round(other["battery"], 1)) if odock is not None and not ocarried else None
                     if mkey is not None and mkey in memo_re:
                         jobs[other["id"]] = memo_re[mkey]
                     else:
-                        j = self._best_job(other, odock, ocarried, pools)
+                        j = self._best_job(other, odock, ocarried, pools, claimed_recons)
                         jobs[other["id"]] = j
                         if mkey is not None:
                             memo_re[mkey] = j
@@ -839,6 +933,15 @@ class SkyFleetController:
 
     def _start(self, d: dict, dock: dict | None, carried: list[dict], job: Tour | None) -> dict:
         """Docked, or airborne and empty: begin the chosen job."""
+        if job is not None and job.recon_zone is not None:
+            if job.wait == 0:
+                rz = job.recon_zone
+                reach = max(10.0, float(d["sensor_radius"]) - 4.0)
+                return self._move(d, rz["x"], rz["y"], reach, f"recon_{rz['id']}")
+            if dock is not None and d["battery"] < d["max_battery"] and dock["power_status"] != "OUTAGE":
+                return {"type": "CHARGE", "drone_id": d["id"], "hub_id": dock["id"], "debug_label": "charge_recon"}
+            if dock is not None:
+                return {"type": "IDLE", "drone_id": d["id"], "debug_label": "wait_recon"}
         if job is not None and job.via is not None:
             return self._move(d, job.via["x"], job.via["y"], HUB_DOCK_RADIUS, f"fetch_{job.via['id']}")
         if dock is None:

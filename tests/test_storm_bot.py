@@ -193,6 +193,24 @@ class StormBotTest(unittest.TestCase):
         self.assertEqual(eng.invalid_actions, 0)
         self.assertLess(cpu_s, 6.0)
 
+    def test_proactively_scans_off_route_recon_zone_and_delivers_hidden_orders(self):
+        # Recon zone is far north of regular orders so no drone passes it by accident.
+        rz = {"id": "RZ1", "x": 500.0, "y": 120.0, "radius": 65.0, "active_tick": 10, "expire_tick": 180}
+        hidden = [
+            {"id": f"HO{i}", "recon_zone_id": "RZ1", "x": 380.0 + 30 * i, "y": 520.0, "hub_id": "H1",
+             "weight": 2.0, "priority": "CRITICAL", "base_reward": 140.0, "rel_deadline": 35, "rel_expire": 60}
+            for i in range(4)
+        ]
+        sc = world(
+            [order("STD1", 250, 720, weight=2.0, priority="STANDARD", deadline=80)],
+            fleet=("SCOUT",), recon_zones=[rz], hidden_orders=hidden,
+        )
+        eng, _ = self.fly(sc)
+        self.assertTrue(eng.recon_zones[0]["scanned"])
+        self.assertLessEqual(eng.recon_zones[0]["scanned_tick"], 35)
+        self.assertGreaterEqual(sum(o["status"] == "DELIVERED" for o in eng._all_orders if o["recon_zone_id"]), 3)
+        self.assertFalse(eng.drones[0]["crashed"])
+
     def test_full_maps_have_no_crashes_or_invalid_actions_and_beat_baseline(self):
         maps = harness.public_maps() + [harness.random_map(9000 + i) for i in range(8)]
         ours, base = harness.evaluate("storm_bot.py", maps), harness.evaluate("bot.py", maps)
