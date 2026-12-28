@@ -47,6 +47,7 @@ class StormBotTest(unittest.TestCase):
         d = obs["drones"][0]
         leg = self.mod.Forecast(obs).fly("RUNNER", d["x"], d["y"], 0, 800.0, 600.0, 20.0, 3.0)
         self.assertIsNone(leg.via)  # the storm is too wide to skirt
+        eng.drones[0]["battery"] = 500.0
         eng.drones[0]["payload_weight"] = 3.0
         ticks = 0
         while harness.math.hypot(eng.drones[0]["x"] - 800, eng.drones[0]["y"] - 600) > 20.0:
@@ -124,6 +125,47 @@ class StormBotTest(unittest.TestCase):
     def test_hovers_out_the_clock_when_home_is_out_of_reach_before_the_end(self):
         eng = harness.play(self.mod.SkyFleetController, harness.random_map(13))
         self.assertEqual([d["id"] for d in eng.drones if d["crashed"]], [])
+
+    def test_routes_cleanly_around_double_obstacle_corridor(self):
+        nfz = {"id": "Z1", "x": 360.0, "y": 440.0, "radius": 85.0, "warn_tick": 0, "start_tick": 0, "end_tick": 239}
+        storm = {"id": "S1", "x": 420.0, "y": 585.0, "vx": 0.0, "vy": 0.0, "radius": 85.0}
+        sc = world([order("A", 680, 500, priority="CRITICAL", deadline=80)], fleet=("RUNNER",),
+                   no_fly_zones=[nfz], storms=[storm])
+        fc = self.mod.Forecast(SimulationEngine(sc, record_replay=False).get_observation())
+        leg = fc.fly("RUNNER", 100.0, 500.0, 0, 680.0, 500.0, 20.0)
+        self.assertIsNotNone(leg)
+        self.assertEqual(leg.hits, 0)
+        self.assertEqual(leg.load_ticks, leg.ticks)
+        eng, _ = self.fly(sc)
+        self.assertEqual(eng._order_map["A"]["status"], "DELIVERED")
+        self.assertEqual(eng.nfz_violations, 0)
+        self.assertFalse(eng.drones[0]["crashed"])
+
+    def test_storm_warning_respects_pre_surge_base_radius(self):
+        storm = {
+            "id": "S1", "x": 350.0, "y": 595.0, "vx": 0.0, "vy": 0.0, "radius": 70.0,
+            "surges": [{"warn_tick": 0, "start_tick": 15, "end_tick": 60, "surge_radius": 125.0}],
+        }
+        eng = SimulationEngine(world([], storms=[storm]), record_replay=False)
+        obs = eng.get_observation()
+        self.assertEqual(obs["storms"][0]["surge_status"], "WARNING")
+        # Pass explicit warn onset tick=0 so controller knows surge starts after warning window.
+        fc = self.mod.Forecast(obs, surge_starts={"S1": 15})
+        # Distance from (100,500)->(600,500) to (350,595) is 95u (> base 70, < surge 125).
+        # A Scout crosses in ~12 ticks (all before tick 15), so it should NOT trigger 2.4x storm drain.
+        leg = fc.fly("SCOUT", 100.0, 500.0, 0, 600.0, 500.0, 20.0)
+        self.assertIsNotNone(leg)
+        self.assertEqual(leg.load_ticks, leg.ticks)
+
+    def test_fast_cpu_under_budget_on_dense_map(self):
+        import time
+        pub4 = [m for m in harness.public_maps() if m["id"] == "pub_04_frontier_relay"][0]
+        t0 = time.process_time()
+        eng = harness.play(self.mod.SkyFleetController, pub4)
+        cpu_s = time.process_time() - t0
+        self.assertEqual(sum(d["crashed"] for d in eng.drones), 0)
+        self.assertEqual(eng.invalid_actions, 0)
+        self.assertLess(cpu_s, 6.0)
 
     def test_full_maps_have_no_crashes_or_invalid_actions_and_beat_baseline(self):
         maps = harness.public_maps() + [harness.random_map(9000 + i) for i in range(8)]

@@ -48,10 +48,10 @@ PARAMS = {
     "margin": 3.0,  # battery always kept in reserve
     "margin_rate": 0.05,  # extra reserve per unit of planned energy
     "margin_late": 0.3,  # extra reserve per tick flown past the wind forecast
-    "beam": 10,
-    "pool": 14,
-    "max_stops": 5,
-    "effort": 1_000_000,  # simulation steps per game before searching gets cheaper
+    "beam": 6,
+    "pool": 12,
+    "max_stops": 4,
+    "effort": 450_000,  # simulation steps per game before searching gets cheaper
     "heavies": 1,  # drafted for orders only a HEAVY can lift
 }
 
@@ -76,20 +76,42 @@ class Tour(NamedTuple):
 
 def _inside(x: float, y: float, circles: list) -> bool:
     for cx, cy, r in circles:
-        if (x - cx) ** 2 + (y - cy) ** 2 <= r * r:
+        dx = x - cx
+        dy = y - cy
+        if dx * dx + dy * dy <= r * r:
             return True
     return False
 
 
 def _touches(x1: float, y1: float, x2: float, y2: float, circles: list, pad: float = 0.0) -> bool:
-    """Does the segment come within `pad` of any circle? Skips far circles cheaply."""
+    """Exact squared-distance segment-circle test with optional padding."""
     if not circles:
         return False
-    mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-    half = math.hypot(x2 - x1, y2 - y1) / 2.0
+    dx = x2 - x1
+    dy = y2 - y1
+    seg_sq = dx * dx + dy * dy
+    if seg_sq <= 1e-12:
+        for cx, cy, r in circles:
+            rp = r + pad + 1e-7
+            ex = cx - x1
+            ey = cy - y1
+            if ex * ex + ey * ey <= rp * rp:
+                return True
+        return False
+    inv_seg = 1.0 / seg_sq
     for cx, cy, r in circles:
-        if (mx - cx) ** 2 + (my - cy) ** 2 <= (half + r + pad) ** 2 and segment_intersects_circle(
-                x1, y1, x2, y2, cx, cy, r + pad):
+        rp = r + pad + 1e-7
+        t = ((cx - x1) * dx + (cy - y1) * dy) * inv_seg
+        if t <= 0.0:
+            ex = cx - x1
+            ey = cy - y1
+        elif t >= 1.0:
+            ex = cx - x2
+            ey = cy - y2
+        else:
+            ex = cx - (x1 + t * dx)
+            ey = cy - (y1 + t * dy)
+        if ex * ex + ey * ey <= rp * rp:
             return True
     return False
 
@@ -97,21 +119,36 @@ def _touches(x1: float, y1: float, x2: float, y2: float, circles: list, pad: flo
 class Forecast:
     """Wind, storms and no-fly zones for the coming ticks, plus exact flight physics."""
 
-    def __init__(self, state: dict, detours: bool = True) -> None:
+    def __init__(self, state: dict, detours: bool = True, surge_starts: dict[str, int] | None = None) -> None:
         self.detours = detours  # False: only plan detours for flights starting right now
         self.steps = 0  # simulation effort, a deterministic stand-in for CPU time
         self.tick = tick = state["tick"]
         self.nfzs = [(z["x"], z["y"], z["radius"], z["start_tick"], z["end_tick"]) for z in state["no_fly_zones"]]
         changes = {w["tick"]: (w["vx"], w["vy"]) for w in state["wind_forecast"]}
         wind = (state["wind"]["vx"], state["wind"]["vy"])
-        storms = [[s["x"], s["y"], s["vx"], s["vy"], s["radius"] if s["surge_status"] == "CALM"
-                   else max(s["radius"], s["target_radius"])] for s in state["storms"]]
+        s_starts = surge_starts or {}
+        storms = []
+        for s in state["storms"]:
+            sid = s["id"]
+            br = s.get("base_radius", s["radius"])
+            tr = s.get("target_radius", s["radius"])
+            st = s.get("surge_status", "CALM")
+            st_tick = s_starts.get(sid, tick) if st == "WARNING" else (tick if st == "SURGE" else 9999)
+            storms.append([s["x"], s["y"], s["vx"], s["vy"], s["radius"], br, tr, st, st_tick])
         self.drift: list[tuple[float, float]] = []
         self.storms: list[list[tuple[float, float, float]]] = []
+        max_sv = 0.0
+        max_rgrow = 0.0
         for k in range(MAX_LEG_TICKS + 1):
+            t_cur = tick + k
             if k:
-                wind = changes.get(tick + k, wind)
+                wind = changes.get(t_cur, wind)
                 for s in storms:
+                    step_x = s[2] + STORM_WIND_COUPLING * wind[0]
+                    step_y = s[3] + STORM_WIND_COUPLING * wind[1]
+                    sv = math.hypot(step_x, step_y)
+                    if sv > max_sv:
+                        max_sv = sv
                     for axis in (0, 1):
                         p = s[axis] + s[axis + 2] + STORM_WIND_COUPLING * wind[axis]
                         if p < 0.0:
@@ -120,7 +157,25 @@ class Forecast:
                             p, s[axis + 2] = 2000.0 - p, -abs(s[axis + 2])
                         s[axis] = p
             self.drift.append((WIND_DRIFT_FACTOR * wind[0], WIND_DRIFT_FACTOR * wind[1]))
-            self.storms.append([(s[0], s[1], s[4]) for s in storms])
+            s_slice = []
+            for s in storms:
+                st = s[7]
+                if st == "CALM":
+                    rad = s[4]
+                elif st == "WARNING":
+                    if t_cur < s[8]:
+                        rad = s[5]
+                    else:
+                        ramp = min(1.0, (t_cur - s[8]) / 5.0)
+                        rad = s[5] + (s[6] - s[5]) * ramp
+                        rg = (s[6] - s[5]) / 5.0
+                        if rg > max_rgrow:
+                            max_rgrow = rg
+                else:
+                    rad = max(s[4], s[6])
+                s_slice.append((s[0], s[1], rad))
+            self.storms.append(s_slice)
+        self.storm_pad_rate = max(max_sv, 5.5 if storms else 0.0) + max_rgrow
         self.gust = max(math.hypot(*w) for w in self.drift)
         self.left = state["max_ticks"] - tick
         self.steady = [1] * (MAX_LEG_TICKS + 1)  # ticks the wind stays unchanged from k
@@ -129,6 +184,16 @@ class Forecast:
                 self.steady[k] = self.steady[k + 1] + 1
         self.zones = [[z[:3] for z in self.nfzs if z[3] <= tick + k <= z[4]] for k in range(MAX_LEG_TICKS + 1)]
         self._cache: dict[tuple, Leg | None] = {}
+        self._vmax_fast = {c: DRONE_SPECS[c]["max_speed"] + self.gust for c in DRONE_SPECS}
+        self._base_drain = {c: DRONE_SPECS[c]["base_drain"] for c in DRONE_SPECS}
+
+    def lb_leg(self, cls: str, x: float, y: float, tx: float, ty: float, reach: float) -> tuple[int, float]:
+        """Fast O(1) optimistic lower bound on (ticks, empty_energy) to reach within `reach`."""
+        d = math.hypot(tx - x, ty - y) - reach
+        if d <= 0.01:
+            return 0, 0.0
+        t_lb = math.ceil(d / self._vmax_fast[cls])
+        return t_lb, t_lb * self._base_drain[cls] + DIST_DRAIN_COEFF * d
 
     def _speed(self, cls: str, x: float, y: float, k: int) -> float:
         speed = DRONE_SPECS[cls]["max_speed"]
@@ -164,21 +229,52 @@ class Forecast:
         return (min(1000.0, max(0.0, x + go * ux - wx)), min(1000.0, max(0.0, y + go * uy - wy)))
 
     def fly(self, cls: str, x: float, y: float, k: int, tx: float, ty: float, reach: float,
-            payload: float = 0.0) -> Leg | None:
+            payload: float = 0.0, allow_detour: bool = True) -> Leg | None:
         """Predict the flight to within `reach` of (tx, ty), starting k ticks from now."""
-        key = (cls, x, y, k, tx, ty, reach)
+        if k == 0:
+            key = (cls, x, y, 0, tx, ty, reach, allow_detour)
+        else:
+            key = (cls, int(x * 0.5), int(y * 0.5), k // 2 if self.steady[min(k, MAX_LEG_TICKS)] >= 6 else k,
+                   int(tx * 0.5), int(ty * 0.5), reach, allow_detour)
         if key in self._cache:
             leg = self._cache[key]
         else:
-            leg = self._cache[key] = self._route(cls, x, y, k, tx, ty, reach)
+            leg = self._cache[key] = self._route(cls, x, y, k, tx, ty, reach, allow_detour=allow_detour)
         if leg is None or not payload:
             return leg
         return leg._replace(energy=leg.energy + WEIGHT_DRAIN_COEFF * payload * leg.load_ticks)
 
-    def _route(self, cls, x, y, k, tx, ty, reach) -> Leg | None:
-        """Straight flight, or the cheapest single-waypoint detour if a hazard is in the way."""
+    def _waypoint_candidates(self, x: float, y: float, k: int, tx: float, ty: float, span_ticks: int) -> list[tuple[float, float]]:
+        dist = math.hypot(tx - x, ty - y)
+        if dist < 1e-6:
+            return []
+        ux, uy = (tx - x) / dist, (ty - y) / dist
+        t0, t1 = self.tick + k, self.tick + k + span_ticks
+        circles = [(zx, zy, r) for zx, zy, r, a, b in self.nfzs if a <= t1 and b >= t0]
+        circles += self.storms[min(MAX_LEG_TICKS, k + span_ticks // 2)]
+        out: list[tuple[float, float]] = []
+        for cx, cy, r in circles:
+            along = (cx - x) * ux + (cy - y) * uy
+            aside = (cy - y) * ux - (cx - x) * uy
+            if not -r < along < dist + r or abs(aside) > r + 45.0:
+                continue
+            for side in ((-1.0, 1.0) if aside > 0.0 else (1.0, -1.0)):
+                for gap in (1.12 * r + 10.0, 1.4 * r + 15.0):
+                    wx, wy = cx - side * gap * uy, cy + side * gap * ux
+                    if 0.0 <= wx <= 1000.0 and 0.0 <= wy <= 1000.0:
+                        out.append((wx, wy))
+        return out
+
+    def _route(self, cls, x, y, k, tx, ty, reach, depth: int = 0, allow_detour: bool = True) -> Leg | None:
+        """Straight flight, or shortest 1- or 2-waypoint detour around storms and no-fly zones."""
         best = self._simulate(cls, x, y, k, tx, ty, reach)
-        if best is None or (k and not self.detours) or (best.hits == 0 and best.load_ticks == best.ticks):
+        if best is None or (best.hits == 0 and best.load_ticks == best.ticks):
+            return best
+        if not allow_detour:
+            return best
+        if k > 0 and (not self.detours or self.steps > 4000) and best.hits == 0:
+            return best
+        if k > 0 and self.steps > 8000:
             return best
 
         def cost(leg: Leg) -> float:
@@ -187,37 +283,49 @@ class Forecast:
         spec = DRONE_SPECS[cls]
         fastest = spec["max_speed"] + self.gust
         per_unit = (1.0 + spec["base_drain"] / CHARGE_RATE_PER_TICK) / fastest + DIST_DRAIN_COEFF / CHARGE_RATE_PER_TICK
-        dist = math.hypot(tx - x, ty - y)
-        ux, uy = (tx - x) / dist, (ty - y) / dist
-        t0, t1 = self.tick + k, self.tick + k + best.ticks
-        circles = [(zx, zy, r) for zx, zy, r, a, b in self.nfzs if a <= t1 and b >= t0]
-        circles += self.storms[min(MAX_LEG_TICKS, k + best.ticks // 2)]
-        for cx, cy, r in circles:
-            along = (cx - x) * ux + (cy - y) * uy
-            aside = (cy - y) * ux - (cx - x) * uy
-            if not -r < along < dist + r or abs(aside) > r + 40.0:
+        best_cost = cost(best)
+        clean_firsts: list[tuple[float, Leg, tuple[float, float]]] = []
+        for wx, wy in self._waypoint_candidates(x, y, k, tx, ty, best.ticks):
+            rest = max(0.0, math.hypot(tx - wx, ty - wy) - reach - WAYPOINT_REACH) * per_unit
+            first = max(0.0, math.hypot(wx - x, wy - y) - WAYPOINT_REACH) * per_unit
+            if first + rest >= best_cost:
                 continue
-            for side in ((-1.0, 1.0) if aside > 0.0 else (1.0, -1.0)):  # shorter way round first
-                for gap in (1.12 * r + 10.0, 1.4 * r + 15.0):
-                    wx, wy = cx - side * gap * uy, cy + side * gap * ux
-                    if not (0.0 <= wx <= 1000.0 and 0.0 <= wy <= 1000.0):
-                        continue
-                    rest = max(0.0, math.hypot(tx - wx, ty - wy) - reach - WAYPOINT_REACH) * per_unit
-                    first = max(0.0, math.hypot(wx - x, wy - y) - WAYPOINT_REACH) * per_unit
-                    if first + rest >= cost(best):
-                        break
-                    one = self._simulate(cls, x, y, k, wx, wy, WAYPOINT_REACH)
-                    if one is None or one.ticks == 0 or cost(one) + rest >= cost(best):
-                        continue
-                    two = self._simulate(cls, one.x, one.y, k + one.ticks, tx, ty, reach)
-                    if two is None:
-                        continue
-                    leg = Leg(one.ticks + two.ticks, one.energy + two.energy, one.load_ticks + two.load_ticks,
-                              two.x, two.y, one.hits + two.hits, (wx, wy))
-                    if cost(leg) < cost(best) - 1e-9:
-                        best = leg
-                    if leg.hits == 0 and leg.load_ticks == leg.ticks:
-                        break  # already clean: a wider berth only costs more
+            one = self._simulate(cls, x, y, k, wx, wy, WAYPOINT_REACH)
+            if one is None or one.ticks == 0 or cost(one) + rest >= best_cost:
+                continue
+            two = self._simulate(cls, one.x, one.y, k + one.ticks, tx, ty, reach)
+            if two is None:
+                continue
+            leg = Leg(one.ticks + two.ticks, one.energy + two.energy, one.load_ticks + two.load_ticks,
+                      two.x, two.y, one.hits + two.hits, (wx, wy))
+            c_leg = cost(leg)
+            if c_leg < best_cost - 1e-9:
+                best = leg
+                best_cost = c_leg
+            if depth == 0 and k == 0 and one.hits == 0 and one.load_ticks == one.ticks and (
+                    two.hits > 0 or two.load_ticks > two.ticks):
+                clean_firsts.append((cost(one) + rest, one, (wx, wy)))
+            if leg.hits == 0 and leg.load_ticks == leg.ticks:
+                break
+
+        # If a single waypoint still clips a second obstacle (2+ hazards), try 2-waypoint routing on immediate legs.
+        if (depth == 0 and k == 0 and len(self.nfzs) + len(self.storms[0]) >= 2
+                and (best.hits > 0 or best.load_ticks > best.ticks + 0.5) and clean_firsts):
+            clean_firsts.sort(key=lambda item: item[0])
+            for lb_c, one, wp1 in clean_firsts[:3]:
+                if lb_c >= best_cost:
+                    break
+                two = self._route(cls, one.x, one.y, k + one.ticks, tx, ty, reach, depth=1)
+                if two is None:
+                    continue
+                leg = Leg(one.ticks + two.ticks, one.energy + two.energy, one.load_ticks + two.load_ticks,
+                          two.x, two.y, one.hits + two.hits, wp1)
+                c_leg = cost(leg)
+                if c_leg < best_cost - 1e-9:
+                    best = leg
+                    best_cost = c_leg
+                if leg.hits == 0 and leg.load_ticks == leg.ticks:
+                    break
         return best
 
     def _simulate(self, cls, x, y, k, tx, ty, reach) -> Leg | None:
@@ -227,30 +335,46 @@ class Forecast:
         energy = load_ticks = 0.0
         hits = n = 0
         limit = min(MAX_LEG_TICKS, self.left) - k
+        drift = self.drift
+        steady = self.steady
+        storms = self.storms
+        zones = self.zones
         while True:
-            dist = math.hypot(tx - x, ty - y)
+            dx = tx - x
+            dy = ty - y
+            dist = math.hypot(dx, dy)
             if dist <= reach - 0.01:
                 return Leg(n, energy, load_ticks, x, y, hits)
             if n >= limit:
                 return None
             i = k + n
             self.steps += 1
-            wx, wy = self.drift[i]
+            wx, wy = drift[i]
 
-            # Away from hazards the drone tracks a straight line: jump several ticks at once.
-            ux, uy = (tx - x) / dist, (ty - y) / dist
+            # Away from hazards the drone tracks a straight line: jump as many clear ticks as possible.
+            ux, uy = dx / dist, dy / dist
             need = dist - reach + 1.0
             cross = wx * uy - wy * ux
-            ground = wx * ux + wy * uy + math.sqrt(max(0.0, vmax * vmax - cross * cross))
+            rad_sq = vmax * vmax - cross * cross
+            ground = wx * ux + wy * uy + (math.sqrt(rad_sq) if rad_sq > 0.0 else 0.0)
             if ground > 3.0:
-                jump = min(6, self.steady[i], limit - n, math.ceil(need / ground))
-                go = min(need, jump * ground)
-                nx, ny = x + go * ux, y + go * uy
-                if self._clear(x, y, nx, ny, i, jump):
-                    energy += jump * base + DIST_DRAIN_COEFF * go
-                    load_ticks += jump
-                    n += jump
-                    x, y = nx, ny
+                rem = limit - n
+                jump = min(steady[i], rem, math.ceil(need / ground))
+                if self.storms[i]:
+                    jump = min(jump, 16)
+                jumped = False
+                while jump >= 2:
+                    go = min(need, jump * ground)
+                    nx, ny = x + go * ux, y + go * uy
+                    if 0.0 <= nx <= 1000.0 and 0.0 <= ny <= 1000.0 and self._clear(x, y, nx, ny, i, jump):
+                        energy += jump * base + DIST_DRAIN_COEFF * go
+                        load_ticks += jump
+                        n += jump
+                        x, y = nx, ny
+                        jumped = True
+                        break
+                    jump >>= 1
+                if jumped:
                     continue
 
             speed = self._speed(cls, x, y, i)
@@ -259,12 +383,10 @@ class Forecast:
             f = min(1.0, speed / span) if span > 1e-6 else 0.0
             nx = min(1000.0, max(0.0, x + f * (ax - x) + wx))
             ny = min(1000.0, max(0.0, y + f * (ay - y) + wy))
-            mult = 1.0
-            if _touches(x, y, nx, ny, self.storms[i]):
-                mult = STORM_BATTERY_MULT
+            mult = STORM_BATTERY_MULT if _touches(x, y, nx, ny, storms[i]) else 1.0
             energy += (base + DIST_DRAIN_COEFF * math.hypot(nx - x, ny - y)) * mult
             load_ticks += mult
-            if _touches(x, y, nx, ny, self.zones[i]):
+            if zones[i] and _touches(x, y, nx, ny, zones[i]):
                 energy += NFZ_EXTRA_DRAIN
                 hits += 1
             x, y = nx, ny
@@ -272,13 +394,17 @@ class Forecast:
 
     def _clear(self, x, y, nx, ny, i, ticks) -> bool:
         """True if no storm or active no-fly zone can touch this stretch while it is flown."""
-        # Storms move well under 8 units per tick.
-        if _touches(x, y, nx, ny, self.storms[min(MAX_LEG_TICKS, i + ticks // 2)], 4.0 * ticks + 1.0):
-            return False
+        if self.storms[i]:
+            mid = min(MAX_LEG_TICKS, i + ticks // 2)
+            pad = self.storm_pad_rate * (ticks * 0.5 + 1.0) + 1.5
+            if _touches(x, y, nx, ny, self.storms[mid], pad):
+                return False
         if not self.nfzs:
             return True
-        last = min(MAX_LEG_TICKS, i + ticks - 1)  # zones last far longer than one jump
-        return not (_touches(x, y, nx, ny, self.zones[i], 1.0) or _touches(x, y, nx, ny, self.zones[last], 1.0))
+        t_start = self.tick + i
+        t_end = t_start + ticks - 1
+        active = [z[:3] for z in self.nfzs if z[3] <= t_end and z[4] >= t_start]
+        return not (active and _touches(x, y, nx, ny, active, 1.0))
 
 
 class SkyFleetController:
@@ -304,6 +430,7 @@ class SkyFleetController:
         self.p = dict(PARAMS)
         self.max_ticks = int(config["max_ticks"])
         self.seen: dict[str, float] = {}
+        self._surge_starts: dict[str, int] = {}
         self.effort = 0
 
     # ---- scoring -------------------------------------------------------------
@@ -311,13 +438,28 @@ class SkyFleetController:
     def _observe(self, state: dict) -> None:
         self.tick = state["tick"]
         self.left = self.max_ticks - self.tick
+        for s in state["storms"]:
+            sid = s["id"]
+            st = s.get("surge_status", "CALM")
+            if st == "CALM":
+                self._surge_starts.pop(sid, None)
+            elif st == "WARNING":
+                if sid not in self._surge_starts:
+                    self._surge_starts[sid] = 5 if self.tick == 0 else self.tick + 10
+            else:
+                self._surge_starts[sid] = min(self._surge_starts.get(sid, self.tick), self.tick)
         # Pace the search so that no map, however stormy, can run into the CPU limit.
         self.thrifty = self.effort > self.p["effort"] * (self.tick + 30) / self.max_ticks
-        self.fc = Forecast(state, detours=not self.thrifty)
+        self.fc = Forecast(state, detours=not self.thrifty, surge_starts=self._surge_starts)
         self.hubs = state["hubs"]
         self.hub_xy = {h["id"]: (h["x"], h["y"]) for h in self.hubs}
         for o in state["orders"]:
             self.seen.setdefault(o["id"], o["base_reward"] * PRIORITY_WEIGHT[o["priority"]])
+        # Order -> nearest-hub optimistic distance for O(1) tour pruning.
+        self.order_home_d = {
+            o["id"]: min(max(0.0, math.hypot(o["x"] - h["x"], o["y"] - h["y"]) - HUB_DOCK_RADIUS) for h in self.hubs)
+            for o in state["orders"]
+        }
         # Scale from raw reward to scenario points: ~160 orders per map, prior mean 260.
         mean = (sum(self.seen.values()) + 20 * 260.0) / (len(self.seen) + 20)
         self.scale = 1.0 / (mean * 160.0)
@@ -360,27 +502,43 @@ class SkyFleetController:
     # ---- tour search -----------------------------------------------------------
 
     def _best_tour(self, d: dict, x: float, y: float, k0: int, battery: float, carried: list[dict],
-                   pool: list[dict], dock: dict | None, beam: int, slack: float = 1.0) -> Tour | None:
+                   pool: list[dict], dock: dict | None, beam: int, slack: float = 1.0,
+                   max_stops: int | None = None) -> Tour | None:
         """Beam search over delivery sequences; every kept tour can get home on its battery."""
         p, cls, cap = self.p, d["drone_class"], d["max_payload"] + 1e-6
+        bat_cap = d["max_battery"] if dock is not None else battery
         base_load = sum(o["weight"] for o in carried)
         options = [(o, 0.0) for o in carried]
         if pool:
-            ranked = []
+            pre = []
+            vmax_f = self.fc._vmax_fast[cls]
+            base_d = self.fc._base_drain[cls]
             for o in pool:
-                leg = self.fc.fly(cls, x, y, k0 + 1, o["x"], o["y"], DELIVERY_RADIUS)
-                if leg and base_load + o["weight"] <= cap:
-                    v = self._value(o, k0 + 1 + leg.ticks, k0)
-                    if v > 0.0:
-                        ranked.append((-v / (leg.ticks + 3), o["id"], o))
-            ranked.sort()
-            options += [(r[2], r[2]["weight"]) for r in ranked[:p["pool"]]]
+                if base_load + o["weight"] > cap:
+                    continue
+                t_lb, e_lb = self.fc.lb_leg(cls, x, y, o["x"], o["y"], DELIVERY_RADIUS)
+                if k0 + 1 + t_lb >= self.left or self.tick + k0 + 1 + t_lb > o["expire_tick"]:
+                    continue
+                hd = self.order_home_d.get(o["id"], 0.0)
+                ht_lb = math.ceil(hd / vmax_f) if hd > 0.01 else 0
+                he_lb = ht_lb * base_d + DIST_DRAIN_COEFF * hd
+                if self.left - (k0 + 1 + t_lb) > 40:
+                    if e_lb + he_lb + WEIGHT_DRAIN_COEFF * (base_load + o["weight"]) * t_lb + p["margin"] > bat_cap:
+                        continue
+                v_lb = self._value(o, k0 + 1 + t_lb, k0)
+                if v_lb > 0.0:
+                    pre.append((-v_lb / (t_lb + 3), o["id"], o))
+            pre.sort()
+            options += [(r[2], r[2]["weight"]) for r in pre[:p["pool"]]]
 
         # (score, stops, delivery ticks, x, y, k, energy, load_ticks, payload, undelivered, hits)
         start = (0.0, (), (), x, y, k0, 0.0, 0.0, base_load, base_load, 0)
         best = self._finish(d, start, battery, dock, k0, slack)
         frontier = [start]
-        for _ in range(p["max_stops"]):
+        limit_stops = p["max_stops"] if max_stops is None else max_stops
+        vmax_f = self.fc._vmax_fast[cls]
+        base_d = self.fc._base_drain[cls]
+        for _ in range(limit_stops):
             children = []
             for node in frontier:
                 _, stops, ticks, nx, ny, k, energy, lt, load, left, hits = node
@@ -388,6 +546,16 @@ class SkyFleetController:
                     if load + extra > cap or any(o is s for s in stops):
                         continue
                     k1 = k + 1 if extra and load == base_load else k  # LOAD takes one tick
+                    t_lb, e_lb = self.fc.lb_leg(cls, nx, ny, o["x"], o["y"], DELIVERY_RADIUS)
+                    if k1 + t_lb >= self.left or self.tick + k1 + t_lb > o["expire_tick"]:
+                        continue
+                    e_next_lb = energy + e_lb + DELIVER_DRAIN + WEIGHT_DRAIN_COEFF * o["weight"] * (lt + t_lb)
+                    if self.left - (k1 + t_lb + 1) > 40:
+                        hd = self.order_home_d.get(o["id"], 0.0)
+                        ht_lb = math.ceil(hd / vmax_f) if hd > 0.01 else 0
+                        e_next_lb += ht_lb * base_d + DIST_DRAIN_COEFF * hd
+                    if e_next_lb + slack * p["margin"] > bat_cap:
+                        continue
                     leg = self.fc.fly(cls, nx, ny, k1, o["x"], o["y"], DELIVERY_RADIUS)
                     if leg is None:
                         continue
@@ -415,16 +583,14 @@ class SkyFleetController:
     def _finish(self, d: dict, node: tuple, battery: float, dock: dict | None, k0: int, slack: float) -> Tour | None:
         """Best way to end a tour after its last stop, or None if no hub is safely reachable."""
         p = self.p
+        cls = d["drone_class"]
+        bat_cap = d["max_battery"] if dock is not None else battery
         _, stops, ticks, x, y, k, energy, lt, _, left, hits = node
-        best = None
-        # Near the end of the game a drone may simply stay airborne.
-        spare = max(0, self.left - k)
-        ends = [(None, Leg(0, 0.0, 0.0, x, y, 0))] if spare <= 40 else []
-        for h in self.hubs:
-            leg = self.fc.fly(d["drone_class"], x, y, k, h["x"], h["y"], HUB_DOCK_RADIUS)
-            if leg:
-                ends.append((h, leg))
-        for hub, leg in ends:
+        val_now = sum(self._value(o, t, k0) for o, t in zip(stops, ticks)) if stops else 0.0
+        best: Tour | None = None
+
+        def eval_end(hub: dict | None, leg: Leg) -> None:
+            nonlocal best
             used = energy + leg.energy + WEIGHT_DRAIN_COEFF * left * (lt + leg.load_ticks)
             if hub is None:
                 used += spare * HOVER_DRAIN * STORM_BATTERY_MULT
@@ -433,9 +599,9 @@ class SkyFleetController:
             wait = 0
             if need > battery:
                 if dock is None or need > d["max_battery"]:
-                    continue
+                    return
                 wait = self._wait_for(dock, k0, need - battery)
-            value = sum(self._value(o, t + wait, k0 + wait) for o, t in zip(stops, ticks))
+            value = val_now if wait == 0 else sum(self._value(o, t + wait, k0 + wait) for o, t in zip(stops, ticks))
             busy = min(end - k0, max(0, self.left - k0))
             busy += used / CHARGE_RATE_PER_TICK * min(1.0, max(0, self.left - end) / 30.0)
             if hub is not None and hub["blackout_end"] is not None:
@@ -449,18 +615,53 @@ class SkyFleetController:
                 score += self.pull[hub["id"]]
             if best is None or score > best.score:
                 best = Tour(score, stops, hub, wait)
+
+        # Near the end of the game a drone may simply stay airborne.
+        spare = max(0, self.left - k)
+        if spare <= 40:
+            hover_used = energy + WEIGHT_DRAIN_COEFF * left * lt + spare * HOVER_DRAIN * STORM_BATTERY_MULT
+            if hover_used + slack * self._reserve(hover_used, k - k0) <= bat_cap:
+                eval_end(None, Leg(0, 0.0, 0.0, x, y, 0))
+
+        hub_lbs = []
+        for h in self.hubs:
+            t_lb, e_lb = self.fc.lb_leg(cls, x, y, h["x"], h["y"], HUB_DOCK_RADIUS)
+            used_lb = energy + e_lb + WEIGHT_DRAIN_COEFF * left * (lt + t_lb)
+            need_lb = used_lb + slack * self._reserve(used_lb, k + t_lb - k0)
+            if need_lb <= bat_cap and k + t_lb <= self.left:
+                hub_lbs.append((e_lb, t_lb, h))
+        hub_lbs.sort(key=lambda item: (item[0], item[2]["id"]))
+
+        for e_lb, t_lb, h in hub_lbs:
+            if best is not None:
+                used_lb = energy + e_lb + WEIGHT_DRAIN_COEFF * left * (lt + t_lb)
+                end_lb = k + t_lb
+                busy_lb = min(end_lb - k0, max(0, self.left - k0))
+                busy_lb += used_lb / CHARGE_RATE_PER_TICK * min(1.0, max(0, self.left - end_lb) / 30.0)
+                ub_score = val_now - self.price * busy_lb - p["energy_price"] * used_lb - NFZ_HIT_POINTS * hits
+                if end_lb < self.left - 12:
+                    ub_score += self.pull[h["id"]]
+                if ub_score <= best.score + 1e-6:
+                    continue
+            leg = self.fc.fly(cls, x, y, k, h["x"], h["y"], HUB_DOCK_RADIUS)
+            if leg:
+                eval_end(h, leg)
         return best
 
     def _best_job(self, d: dict, dock: dict | None, carried: list[dict], pools: dict[str, list[dict]]) -> Tour | None:
         """Best tour from this hub, or from another hub after flying there empty."""
         best = None
+        cap = d["max_payload"] + 1e-6
         if dock is not None:
             best = self._best_tour(d, d["x"], d["y"], 0, d["battery"], carried, pools[dock["id"]], dock,
                                    3 if self.thrifty else self.p["beam"])
             if carried or (best and best.stops and best.wait == 0 and best.score > 4.0):
                 return best
         for h in self.hubs:
-            if h is dock or not pools[h["id"]]:
+            if h is dock or not any(o["weight"] <= cap for o in pools[h["id"]]):
+                continue
+            t_lb, e_lb = self.fc.lb_leg(d["drone_class"], d["x"], d["y"], h["x"], h["y"], HUB_DOCK_RADIUS)
+            if t_lb >= self.left or d["battery"] - e_lb < self._reserve(e_lb, t_lb):
                 continue
             leg = self.fc.fly(d["drone_class"], d["x"], d["y"], 0, h["x"], h["y"], HUB_DOCK_RADIUS)
             if leg is None or leg.ticks >= self.left:
@@ -468,7 +669,7 @@ class SkyFleetController:
             after = d["battery"] - leg.energy
             if after < self._reserve(leg.energy, leg.ticks):
                 continue
-            tour = self._best_tour(d, leg.x, leg.y, leg.ticks, after, [], pools[h["id"]], h, 3)
+            tour = self._best_tour(d, leg.x, leg.y, leg.ticks, after, [], pools[h["id"]], h, 3, max_stops=3)
             if tour is None or not tour.stops:
                 continue
             score = (tour.score - self.price * (leg.ticks + leg.energy / CHARGE_RATE_PER_TICK)
@@ -505,8 +706,18 @@ class SkyFleetController:
             else:
                 free.append((d, dock, carried))
 
-        # Hand out tours best-first; only drones that lost an order have to re-plan.
-        jobs = {d["id"]: self._best_job(d, dock, carried, pools) for d, dock, carried in free}
+        # Hand out tours best-first; deduplicate identical idle docked drones and only re-plan conflicts.
+        jobs: dict[str, Tour | None] = {}
+        memo_jobs: dict[tuple, Tour | None] = {}
+        for d, dock, carried in free:
+            mkey = (d["drone_class"], dock["id"], round(d["battery"], 1)) if dock is not None and not carried else None
+            if mkey is not None and mkey in memo_jobs:
+                jobs[d["id"]] = memo_jobs[mkey]
+            else:
+                j = self._best_job(d, dock, carried, pools)
+                jobs[d["id"]] = j
+                if mkey is not None:
+                    memo_jobs[mkey] = j
         while free:
             pick = max(free, key=lambda f: jobs[f[0]["id"]].score if jobs[f[0]["id"]] else -1e9)
             free.remove(pick)
@@ -518,10 +729,18 @@ class SkyFleetController:
             taken = {o["id"] for o in job.stops}
             for hid in pools:
                 pools[hid] = [o for o in pools[hid] if o["id"] not in taken]
+            memo_re: dict[tuple, Tour | None] = {}
             for other, odock, ocarried in free:
                 ojob = jobs[other["id"]]
                 if ojob and any(o["id"] in taken for o in ojob.stops):
-                    jobs[other["id"]] = self._best_job(other, odock, ocarried, pools)
+                    mkey = (other["drone_class"], odock["id"], round(other["battery"], 1)) if odock is not None and not ocarried else None
+                    if mkey is not None and mkey in memo_re:
+                        jobs[other["id"]] = memo_re[mkey]
+                    else:
+                        j = self._best_job(other, odock, ocarried, pools)
+                        jobs[other["id"]] = j
+                        if mkey is not None:
+                            memo_re[mkey] = j
         self.effort += self.fc.steps
         return actions
 
