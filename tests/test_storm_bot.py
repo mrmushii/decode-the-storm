@@ -100,7 +100,7 @@ class StormBotTest(unittest.TestCase):
 
     def test_draft_is_legal_and_leaves_no_affordable_drone_unbought(self):
         bot = self.mod.SkyFleetController
-        for budget in (80, 300, 850, 1000, 1100, 2000):
+        for budget in (80, 150, 300, 720, 850, 950, 1000, 1100, 1200, 2000):
             with self.subTest(budget):
                 sc = {**harness.random_map(1), "fleet_budget": budget}
                 cfg = SimulationEngine(sc, record_replay=False).get_init_config()
@@ -109,6 +109,32 @@ class StormBotTest(unittest.TestCase):
                 self.assertEqual(errors, [])
                 spent = sum(cfg["drone_specs"][d["drone_class"]]["cost"] for d in draft)
                 self.assertTrue(len(draft) == 14 or budget - spent < 80)
+
+    def test_draft_orders_heavies_before_runners_before_scouts_and_scales_heavies(self):
+        bot = self.mod.SkyFleetController
+        rank = {"HEAVY": 0, "RUNNER": 1, "SCOUT": 2}
+        for budget in (720, 850, 1000, 1100, 1200):
+            with self.subTest(budget):
+                sc = {**harness.random_map(2), "fleet_budget": budget}
+                cfg = SimulationEngine(sc, record_replay=False).get_init_config()
+                draft = bot.select_fleet(bot.__new__(bot), cfg)
+                classes = [d["drone_class"] for d in draft]
+                self.assertEqual([rank[c] for c in classes], sorted(rank[c] for c in classes))
+                # Ensure heavy cargo coverage is never dropped to 0 at >= 850 budget, and scales to >= 2 at >= 900.
+                heavies = classes.count("HEAVY")
+                self.assertGreaterEqual(heavies, 2 if budget >= 950 else 1)
+                self.assertGreaterEqual(classes.count("SCOUT"), 1)
+
+    def test_draft_handles_single_hub_and_minimum_budget(self):
+        bot = self.mod.SkyFleetController
+        sc = world([], hubs=[{"id": "H1", "x": 500.0, "y": 500.0, "charge_pads": 1}], fleet_budget=80, max_fleet_size=14)
+        cfg = SimulationEngine(sc, record_replay=False).get_init_config()
+        draft = bot.select_fleet(bot.__new__(bot), cfg)
+        _, errors = harness.validate_fleet_draft(draft, 80, 14, {"H1"})
+        self.assertEqual(errors, [])
+        self.assertEqual(len(draft), 1)
+        self.assertEqual(draft[0]["drone_class"], "SCOUT")
+        self.assertEqual(draft[0]["home_hub"], "H1")
 
     def test_flies_around_active_no_fly_zone(self):
         nfz = {"id": "Z", "x": 350.0, "y": 505.0, "radius": 80.0, "warn_tick": 0, "start_tick": 0, "end_tick": 239}

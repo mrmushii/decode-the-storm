@@ -409,22 +409,104 @@ class Forecast:
 
 class SkyFleetController:
     def select_fleet(self, config: dict) -> list[dict] | None:
-        """Spend the whole budget on a Runner core with some Scouts and a fixed few Heavies."""
-        budget, hubs = int(config["fleet_budget"]), [h["id"] for h in config["hubs"]]
+        """Draft a balanced fleet ordered HEAVY -> RUNNER -> SCOUT for same-tick relays."""
+        budget = int(config["fleet_budget"])
+        hubs = list(config["hubs"])
+        if not hubs:
+            return None
         size = int(config["max_fleet_size"])
         cost = {c: int(s["cost"]) for c, s in config["drone_specs"].items()}
+        min_cost = min(cost.values())
+        total_pads = sum(max(1, int(h.get("charge_pads", 1))) for h in hubs)
+        recons = list(config.get("initial_recon_zones", []))
+        early_dark = {
+            b["hub_id"]
+            for b in config.get("initial_hub_blackouts", [])
+            if int(b.get("start_tick", 999)) <= 35
+        }
+
+        h_tgt = 0 if budget < 320 else (1 if budget < 950 else 2)
+        tight_pads = total_pads <= len(hubs) + 1
+        s_base = 1 if tight_pads else (2 if not recons else max(2, min(3, len(recons) + 1)))
+
         best = None
-        for r, s, h in itertools.product(range(size + 1), repeat=3):
-            spent = r * cost["RUNNER"] + s * cost["SCOUT"] + h * cost["HEAVY"]
-            if not 1 <= r + s + h <= size or spent > budget:
-                continue
-            # Every penalty is below a Scout's price, so no affordable drone is left unbought.
-            fit = spent - 60 * abs(h - PARAMS["heavies"]) - 40 * max(0, s - (r + 1) // 2) - 40 * (s == 0)
-            if best is None or (fit, r) > best[0]:
-                best = ((fit, r), ["RUNNER"] * r + ["SCOUT"] * s + ["HEAVY"] * h)
+        for h in range(min(size, budget // cost["HEAVY"]) + 1):
+            rem_h = budget - h * cost["HEAVY"]
+            for r in range(min(size - h, rem_h // cost["RUNNER"]) + 1):
+                rem_r = rem_h - r * cost["RUNNER"]
+                s = min(size - h - r, rem_r // cost["SCOUT"])
+                n = h + r + s
+                spent = h * cost["HEAVY"] + r * cost["RUNNER"] + s * cost["SCOUT"]
+                if n < 1 or spent > budget:
+                    continue
+                if n < size and budget - spent >= min_cost:
+                    continue
+                s_tgt = min(s_base, max(1 if budget >= 250 else 0, round(0.28 * n)))
+                if recons and budget >= 400:
+                    s_tgt = max(s_tgt, min(3, len(recons) + 1))
+                fit = (
+                    16.0 * n
+                    + 0.6 * spent
+                    + 20.0 * r
+                    - 160.0 * abs(h - h_tgt)
+                    - 45.0 * abs(s - s_tgt)
+                    - (100.0 if s == 0 and budget >= 250 else 0.0)
+                )
+                key = (fit, r, -abs(h - h_tgt), n)
+                if best is None or key > best[0]:
+                    best = (key, (h, r, s))
         if best is None:
             return None
-        return [{"drone_class": c, "home_hub": hubs[i % len(hubs)]} for i, c in enumerate(best[1])]
+
+        h_cnt, r_cnt, s_cnt = best[1]
+        hub_weight = {
+            h["id"]: max(1, int(h.get("charge_pads", 1))) * (0.6 if h["id"] in early_dark else 1.0)
+            for h in hubs
+        }
+        placed = {h["id"]: 0 for h in hubs}
+
+        def pick_hub(used_for_class: set[str] | None = None) -> str:
+            cands = hubs
+            if used_for_class is not None:
+                fresh = [hb for hb in hubs if hb["id"] not in used_for_class]
+                if fresh:
+                    cands = fresh
+            chosen = min(
+                cands,
+                key=lambda hb: (placed[hb["id"]] / hub_weight[hb["id"]], -hub_weight[hb["id"]], hb["id"]),
+            )
+            placed[chosen["id"]] += 1
+            return chosen["id"]
+
+        draft: list[dict[str, str]] = []
+        # 1. Place HEAVY drones first (execution order allows 0-tick UNLOAD -> LOAD handoffs).
+        heavy_hubs: set[str] = set()
+        for _ in range(h_cnt):
+            hid = pick_hub(heavy_hubs)
+            heavy_hubs.add(hid)
+            draft.append({"drone_class": "HEAVY", "home_hub": hid})
+
+        # Reserve Scout slots near recon zones, then fill Runners and Scouts cleanly in order.
+        scout_hubs: list[str] = []
+        for rz in sorted(recons, key=lambda z: (int(z.get("active_tick", 0)), str(z.get("id", "")))):
+            if len(scout_hubs) >= s_cnt:
+                break
+            near = min(
+                hubs,
+                key=lambda hb: (math.hypot(hb["x"] - rz["x"], hb["y"] - rz["y"]), hb["id"]),
+            )
+            placed[near["id"]] += 1
+            scout_hubs.append(near["id"])
+
+        for _ in range(r_cnt):
+            draft.append({"drone_class": "RUNNER", "home_hub": pick_hub()})
+
+        for hid in scout_hubs:
+            draft.append({"drone_class": "SCOUT", "home_hub": hid})
+        for _ in range(s_cnt - len(scout_hubs)):
+            draft.append({"drone_class": "SCOUT", "home_hub": pick_hub()})
+
+        return draft
 
     def __init__(self, config: dict) -> None:
         self.p = dict(PARAMS)
