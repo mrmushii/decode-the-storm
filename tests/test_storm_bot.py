@@ -120,9 +120,9 @@ class StormBotTest(unittest.TestCase):
                 draft = bot.select_fleet(bot.__new__(bot), cfg)
                 classes = [d["drone_class"] for d in draft]
                 self.assertEqual([rank[c] for c in classes], sorted(rank[c] for c in classes))
-                # Ensure heavy cargo coverage is never dropped to 0 at >= 850 budget, and scales to >= 2 at >= 900.
+                # Ensure heavy cargo coverage is never dropped to 0 at >= 850 budget, and scales to >= 2 at >= 1150.
                 heavies = classes.count("HEAVY")
-                self.assertGreaterEqual(heavies, 2 if budget >= 950 else 1)
+                self.assertGreaterEqual(heavies, 2 if budget >= 1150 else 1)
                 self.assertGreaterEqual(classes.count("SCOUT"), 1)
 
     def test_draft_handles_single_hub_and_minimum_budget(self):
@@ -210,6 +210,113 @@ class StormBotTest(unittest.TestCase):
         self.assertLessEqual(eng.recon_zones[0]["scanned_tick"], 35)
         self.assertGreaterEqual(sum(o["status"] == "DELIVERED" for o in eng._all_orders if o["recon_zone_id"]), 3)
         self.assertFalse(eng.drones[0]["crashed"])
+
+    def test_relays_long_range_orders_via_bridge_hub(self):
+        hubs = [
+            {"id": "H1", "x": 120.0, "y": 500.0, "charge_pads": 2},
+            {"id": "H2", "x": 520.0, "y": 500.0, "charge_pads": 2},
+        ]
+        ords = [
+            order("R1", 890, 480, hub="H1", weight=3.0, priority="CRITICAL", deadline=80),
+            order("R2", 900, 520, hub="H1", weight=3.0, priority="CRITICAL", deadline=80),
+            order("R3", 880, 500, hub="H1", weight=3.0, priority="CRITICAL", deadline=80),
+        ]
+        sc = world(
+            ords, hubs=hubs,
+            wind_schedule=[{"tick": 0, "vx": -14.0, "vy": 0.0}],
+            default_fleet=[
+                {"drone_class": "HEAVY", "home_hub": "H1"},
+                {"drone_class": "SCOUT", "home_hub": "H2"},
+            ],
+        )
+        eng, log = self.fly(sc)
+        self.assertTrue(any(e["type"] == "UNLOAD" and e["hub_id"] == "H2" for e in eng.events))
+        self.assertEqual({o["status"] for o in eng._all_orders}, {"DELIVERED"})
+        self.assertEqual(sum(d["crashed"] for d in eng.drones), 0)
+        self.assertEqual(eng.invalid_actions, 0)
+
+    def test_never_causes_invalid_load_when_later_drone_unloads(self):
+        hubs = [
+            {"id": "H1", "x": 120.0, "y": 500.0, "charge_pads": 2},
+            {"id": "H2", "x": 520.0, "y": 500.0, "charge_pads": 2},
+        ]
+        ords = [
+            order("R1", 890, 480, hub="H1", weight=3.0, priority="CRITICAL", deadline=85),
+            order("R2", 900, 520, hub="H1", weight=3.0, priority="CRITICAL", deadline=85),
+        ]
+        # SCOUT drafted BEFORE HEAVY: same-tick LOAD after UNLOAD would be invalid if not guarded.
+        sc = world(
+            ords, hubs=hubs,
+            wind_schedule=[{"tick": 0, "vx": -14.0, "vy": 0.0}],
+            default_fleet=[
+                {"drone_class": "SCOUT", "home_hub": "H2"},
+                {"drone_class": "HEAVY", "home_hub": "H1"},
+            ],
+        )
+        eng, _ = self.fly(sc)
+        self.assertEqual(eng.invalid_actions, 0)
+        self.assertEqual(sum(d["crashed"] for d in eng.drones), 0)
+        self.assertEqual({o["status"] for o in eng._all_orders}, {"DELIVERED"})
+
+    def test_pitstop_charges_with_heavy_cargo_for_long_range_delivery(self):
+        hubs = [
+            {"id": "H1", "x": 100.0, "y": 500.0, "charge_pads": 2},
+            {"id": "H2", "x": 520.0, "y": 500.0, "charge_pads": 2},
+        ]
+        # 12kg order 850u away into strong headwind: exceeds single-tank Heavy round trip, needs pit-stop at H2.
+        ords = [order("HV1", 950, 500, hub="H1", weight=12.0, priority="CRITICAL", deadline=115)]
+        sc = world(
+            ords, hubs=hubs,
+            wind_schedule=[{"tick": 0, "vx": -16.0, "vy": 0.0}],
+            default_fleet=[{"drone_class": "HEAVY", "home_hub": "H1"}],
+        )
+        eng, log = self.fly(sc)
+        self.assertEqual(eng._order_map["HV1"]["status"], "DELIVERED")
+        self.assertIn("CHARGE", {a["type"] for _, a in log})
+        self.assertFalse(eng.drones[0]["crashed"])
+        self.assertEqual(eng.invalid_actions, 0)
+
+    def test_handles_simultaneous_all_hub_blackout_safely(self):
+        hubs = [
+            {"id": "H1", "x": 200.0, "y": 500.0, "charge_pads": 2},
+            {"id": "H2", "x": 800.0, "y": 500.0, "charge_pads": 2},
+        ]
+        blackouts = [
+            {"id": "B1", "hub_id": "H1", "warn_tick": 0, "start_tick": 15, "end_tick": 120},
+            {"id": "B2", "hub_id": "H2", "warn_tick": 0, "start_tick": 15, "end_tick": 120},
+        ]
+        ords = [order(f"O{i}", 350 + 60 * i, 500, hub="H1", spawn=i * 10, deadline=i * 10 + 45) for i in range(6)]
+        sc = world(ords, hubs=hubs, fleet=("RUNNER", "SCOUT"), hub_blackouts=blackouts)
+        eng, _ = self.fly(sc)
+        self.assertEqual(sum(d["crashed"] for d in eng.drones), 0)
+        self.assertEqual(eng.invalid_actions, 0)
+        self.assertGreaterEqual(sum(o["status"] == "DELIVERED" for o in eng._all_orders), 4)
+
+    def test_class_specialization_assigns_scout_to_perishable_and_heavy_to_heavy(self):
+        ords = [
+            order("HVY", 360, 500, hub="H1", weight=11.0, priority="CRITICAL", deadline=45),
+            order("MED", 360, 540, hub="H1", weight=2.0, priority="CRITICAL", deadline=35, perishable=True, decay_rate=0.03),
+        ]
+        sc = world(ords, fleet=("HEAVY", "SCOUT"))
+        eng, log = self.fly(sc)
+        t0_loads = {a["drone_id"]: a["order_ids"] for t, a in log if t == 0 and a["type"] == "LOAD"}
+        self.assertEqual(t0_loads.get("D01_H"), ["HVY"])
+        self.assertEqual(t0_loads.get("D02_S"), ["MED"])
+        self.assertEqual({o["status"] for o in eng._all_orders}, {"DELIVERED"})
+
+    def test_docks_at_nearby_hub_instead_of_wasteful_endgame_hover(self):
+        # Airborne Runner near H1 with 20 ticks left and no orders: docking costs ~2 battery vs 12+ battery hovering.
+        sc = world([], fleet=("RUNNER",), max_ticks=25)
+        eng = SimulationEngine(sc, record_replay=False)
+        eng.drones[0]["x"] = 160.0  # 60u from H1 (100, 500) -> 2 ticks (~4 battery) to dock vs 25*0.6=15 battery hovering!
+        bot = self.mod.SkyFleetController(eng.get_init_config())
+        hover_ticks = 0
+        for _ in range(eng.max_ticks):
+            eng.step(bot.decide(eng.get_observation()))
+            if eng.drones[0]["status"] == "HOVER":
+                hover_ticks += 1
+        self.assertFalse(eng.drones[0]["crashed"])
+        self.assertEqual(hover_ticks, 0)
 
     def test_full_maps_have_no_crashes_or_invalid_actions_and_beat_baseline(self):
         maps = harness.public_maps() + [harness.random_map(9000 + i) for i in range(8)]
