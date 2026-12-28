@@ -1,5 +1,20 @@
-﻿__pycache__/
+# Python
+__pycache__/
 *.py[cod]
-viewer/replay.json
+.pytest_cache/
+
+# Generated replays
+replays/
+viewer/*.json
+
+# Simulation & screen-recorded videos
+Public test videos/
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
+
+# OS files
 .DS_Store
 Thumbs.db
