@@ -3,12 +3,14 @@
 Each tick the bot projects wind, storms and no-fly zones forward, then plans whole
 tours (load -> several drops -> hub) for every drone that can still change its mind.
 A tour is only allowed if its predicted battery use, plus a margin, still ends at a
-hub. Tours are compared in scenario points, minus the price of the drone time and
+hub. Flights skirt storms and no-fly zones when that is cheaper than crossing them.
+Tours are compared in scenario points, minus the price of the drone time and
 energy they use, and handed out best-first so drones never chase the same order.
 """
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import NamedTuple
 
@@ -35,6 +37,7 @@ PRIORITY_WEIGHT = {"STANDARD": 1.0, "URGENT": 2.0, "CRITICAL": 4.0}
 DELIVER_DRAIN = 0.3
 NFZ_HIT_POINTS = 6.25  # 125 safety points * 0.05
 MAX_LEG_TICKS = 90
+WAYPOINT_REACH = 8.0
 
 PARAMS = {
     "tick_price": 0.12,  # points one drone-tick is worth elsewhere, when orders are plentiful
@@ -48,6 +51,8 @@ PARAMS = {
     "beam": 10,
     "pool": 14,
     "max_stops": 5,
+    "effort": 1_000_000,  # simulation steps per game before searching gets cheaper
+    "heavies": 1,  # drafted for orders only a HEAVY can lift
 }
 
 
@@ -58,6 +63,7 @@ class Leg(NamedTuple):
     x: float
     y: float
     hits: int  # no-fly-zone violations
+    via: tuple[float, float] | None = None  # waypoint that skirts a hazard
 
 
 class Tour(NamedTuple):
@@ -68,10 +74,32 @@ class Tour(NamedTuple):
     via: dict | None = None  # hub to fly to first, when loading elsewhere
 
 
+def _inside(x: float, y: float, circles: list) -> bool:
+    for cx, cy, r in circles:
+        if (x - cx) ** 2 + (y - cy) ** 2 <= r * r:
+            return True
+    return False
+
+
+def _touches(x1: float, y1: float, x2: float, y2: float, circles: list, pad: float = 0.0) -> bool:
+    """Does the segment come within `pad` of any circle? Skips far circles cheaply."""
+    if not circles:
+        return False
+    mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    half = math.hypot(x2 - x1, y2 - y1) / 2.0
+    for cx, cy, r in circles:
+        if (mx - cx) ** 2 + (my - cy) ** 2 <= (half + r + pad) ** 2 and segment_intersects_circle(
+                x1, y1, x2, y2, cx, cy, r + pad):
+            return True
+    return False
+
+
 class Forecast:
     """Wind, storms and no-fly zones for the coming ticks, plus exact flight physics."""
 
-    def __init__(self, state: dict) -> None:
+    def __init__(self, state: dict, detours: bool = True) -> None:
+        self.detours = detours  # False: only plan detours for flights starting right now
+        self.steps = 0  # simulation effort, a deterministic stand-in for CPU time
         self.tick = tick = state["tick"]
         self.nfzs = [(z["x"], z["y"], z["radius"], z["start_tick"], z["end_tick"]) for z in state["no_fly_zones"]]
         changes = {w["tick"]: (w["vx"], w["vy"]) for w in state["wind_forecast"]}
@@ -93,31 +121,34 @@ class Forecast:
                         s[axis] = p
             self.drift.append((WIND_DRIFT_FACTOR * wind[0], WIND_DRIFT_FACTOR * wind[1]))
             self.storms.append([(s[0], s[1], s[4]) for s in storms])
+        self.gust = max(math.hypot(*w) for w in self.drift)
         self.left = state["max_ticks"] - tick
         self.steady = [1] * (MAX_LEG_TICKS + 1)  # ticks the wind stays unchanged from k
         for k in range(MAX_LEG_TICKS - 1, -1, -1):
             if self.drift[k + 1] == self.drift[k]:
                 self.steady[k] = self.steady[k + 1] + 1
+        self.zones = [[z[:3] for z in self.nfzs if z[3] <= tick + k <= z[4]] for k in range(MAX_LEG_TICKS + 1)]
         self._cache: dict[tuple, Leg | None] = {}
 
     def _speed(self, cls: str, x: float, y: float, k: int) -> float:
         speed = DRONE_SPECS[cls]["max_speed"]
-        if any(math.hypot(x - sx, y - sy) <= r for sx, sy, r in self.storms[k]):
+        if _inside(x, y, self.storms[k]):
             speed *= STORM_SPEED_MULT
-        if self.in_nfz(x, y, k):
+        if _inside(x, y, self.zones[k]):
             speed *= NFZ_SPEED_MULT
         return speed
 
     def in_nfz(self, x: float, y: float, k: int) -> bool:
-        t = self.tick + k
-        return any(a <= t <= b and math.hypot(x - zx, y - zy) <= r for zx, zy, r, a, b in self.nfzs)
+        return _inside(x, y, self.zones[min(k, MAX_LEG_TICKS)])
 
     def storm_mult(self, x: float, y: float, k: int) -> float:
-        k = min(k, MAX_LEG_TICKS)
-        return STORM_BATTERY_MULT if any(math.hypot(x - sx, y - sy) <= r for sx, sy, r in self.storms[k]) else 1.0
+        return STORM_BATTERY_MULT if _inside(x, y, self.storms[min(k, MAX_LEG_TICKS)]) else 1.0
 
     def steer(self, cls: str, x: float, y: float, k: int, tx: float, ty: float, reach: float) -> tuple[float, float]:
         """MOVE target that cancels crosswind and stops just inside `reach` of (tx, ty)."""
+        leg = self.fly(cls, x, y, k, tx, ty, reach)
+        if leg is not None and leg.via is not None:
+            (tx, ty), reach = leg.via, WAYPOINT_REACH
         k = min(k, MAX_LEG_TICKS)
         return self._aim(self._speed(cls, x, y, k), x, y, k, tx, ty, reach)
 
@@ -139,10 +170,55 @@ class Forecast:
         if key in self._cache:
             leg = self._cache[key]
         else:
-            leg = self._cache[key] = self._simulate(cls, x, y, k, tx, ty, reach)
+            leg = self._cache[key] = self._route(cls, x, y, k, tx, ty, reach)
         if leg is None or not payload:
             return leg
         return leg._replace(energy=leg.energy + WEIGHT_DRAIN_COEFF * payload * leg.load_ticks)
+
+    def _route(self, cls, x, y, k, tx, ty, reach) -> Leg | None:
+        """Straight flight, or the cheapest single-waypoint detour if a hazard is in the way."""
+        best = self._simulate(cls, x, y, k, tx, ty, reach)
+        if best is None or (k and not self.detours) or (best.hits == 0 and best.load_ticks == best.ticks):
+            return best
+
+        def cost(leg: Leg) -> float:
+            return leg.ticks + leg.energy / CHARGE_RATE_PER_TICK + 40.0 * leg.hits
+
+        spec = DRONE_SPECS[cls]
+        fastest = spec["max_speed"] + self.gust
+        per_unit = (1.0 + spec["base_drain"] / CHARGE_RATE_PER_TICK) / fastest + DIST_DRAIN_COEFF / CHARGE_RATE_PER_TICK
+        dist = math.hypot(tx - x, ty - y)
+        ux, uy = (tx - x) / dist, (ty - y) / dist
+        t0, t1 = self.tick + k, self.tick + k + best.ticks
+        circles = [(zx, zy, r) for zx, zy, r, a, b in self.nfzs if a <= t1 and b >= t0]
+        circles += self.storms[min(MAX_LEG_TICKS, k + best.ticks // 2)]
+        for cx, cy, r in circles:
+            along = (cx - x) * ux + (cy - y) * uy
+            aside = (cy - y) * ux - (cx - x) * uy
+            if not -r < along < dist + r or abs(aside) > r + 40.0:
+                continue
+            for side in ((-1.0, 1.0) if aside > 0.0 else (1.0, -1.0)):  # shorter way round first
+                for gap in (1.12 * r + 10.0, 1.4 * r + 15.0):
+                    wx, wy = cx - side * gap * uy, cy + side * gap * ux
+                    if not (0.0 <= wx <= 1000.0 and 0.0 <= wy <= 1000.0):
+                        continue
+                    rest = max(0.0, math.hypot(tx - wx, ty - wy) - reach - WAYPOINT_REACH) * per_unit
+                    first = max(0.0, math.hypot(wx - x, wy - y) - WAYPOINT_REACH) * per_unit
+                    if first + rest >= cost(best):
+                        break
+                    one = self._simulate(cls, x, y, k, wx, wy, WAYPOINT_REACH)
+                    if one is None or one.ticks == 0 or cost(one) + rest >= cost(best):
+                        continue
+                    two = self._simulate(cls, one.x, one.y, k + one.ticks, tx, ty, reach)
+                    if two is None:
+                        continue
+                    leg = Leg(one.ticks + two.ticks, one.energy + two.energy, one.load_ticks + two.load_ticks,
+                              two.x, two.y, one.hits + two.hits, (wx, wy))
+                    if cost(leg) < cost(best) - 1e-9:
+                        best = leg
+                    if leg.hits == 0 and leg.load_ticks == leg.ticks:
+                        break  # already clean: a wider berth only costs more
+        return best
 
     def _simulate(self, cls, x, y, k, tx, ty, reach) -> Leg | None:
         """Copy of the engine's MOVE physics; None if the drone cannot arrive before the game ends."""
@@ -158,6 +234,7 @@ class Forecast:
             if n >= limit:
                 return None
             i = k + n
+            self.steps += 1
             wx, wy = self.drift[i]
 
             # Away from hazards the drone tracks a straight line: jump several ticks at once.
@@ -183,13 +260,11 @@ class Forecast:
             nx = min(1000.0, max(0.0, x + f * (ax - x) + wx))
             ny = min(1000.0, max(0.0, y + f * (ay - y) + wy))
             mult = 1.0
-            if any(segment_intersects_circle(x, y, nx, ny, sx, sy, r) for sx, sy, r in self.storms[i]):
+            if _touches(x, y, nx, ny, self.storms[i]):
                 mult = STORM_BATTERY_MULT
             energy += (base + DIST_DRAIN_COEFF * math.hypot(nx - x, ny - y)) * mult
             load_ticks += mult
-            t = self.tick + i
-            if any(a <= t <= b and segment_intersects_circle(x, y, nx, ny, zx, zy, r)
-                   for zx, zy, r, a, b in self.nfzs):
+            if _touches(x, y, nx, ny, self.zones[i]):
                 energy += NFZ_EXTRA_DRAIN
                 hits += 1
             x, y = nx, ny
@@ -197,45 +272,48 @@ class Forecast:
 
     def _clear(self, x, y, nx, ny, i, ticks) -> bool:
         """True if no storm or active no-fly zone can touch this stretch while it is flown."""
-        slop = 4.0 * ticks + 1.0  # storms move well under 8 units per tick
-        for sx, sy, r in self.storms[min(MAX_LEG_TICKS, i + ticks // 2)]:
-            if segment_intersects_circle(x, y, nx, ny, sx, sy, r + slop):
-                return False
-        t0 = self.tick + i
-        for zx, zy, r, a, b in self.nfzs:
-            if a <= t0 + ticks - 1 and b >= t0 and segment_intersects_circle(x, y, nx, ny, zx, zy, r + 1.0):
-                return False
-        return True
+        # Storms move well under 8 units per tick.
+        if _touches(x, y, nx, ny, self.storms[min(MAX_LEG_TICKS, i + ticks // 2)], 4.0 * ticks + 1.0):
+            return False
+        if not self.nfzs:
+            return True
+        last = min(MAX_LEG_TICKS, i + ticks - 1)  # zones last far longer than one jump
+        return not (_touches(x, y, nx, ny, self.zones[i], 1.0) or _touches(x, y, nx, ny, self.zones[last], 1.0))
 
 
 class SkyFleetController:
     def select_fleet(self, config: dict) -> list[dict] | None:
-        """Same balanced draft as the starter bot (fleet tuning is a separate step)."""
+        """Spend the whole budget on a Runner core with some Scouts and a fixed few Heavies."""
         budget, hubs = int(config["fleet_budget"]), [h["id"] for h in config["hubs"]]
+        size = int(config["max_fleet_size"])
         cost = {c: int(s["cost"]) for c, s in config["drone_specs"].items()}
-        pattern = ["RUNNER", "SCOUT", "HEAVY"]
-        draft: list[dict] = []
-        while len(draft) < int(config["max_fleet_size"]):
-            cls = pattern[len(draft) % 3]
-            if cost[cls] > budget:
-                cls = "SCOUT"
-            if cost[cls] > budget:
-                break
-            budget -= cost[cls]
-            draft.append({"drone_class": cls, "home_hub": hubs[len(draft) % len(hubs)]})
-        return draft
+        best = None
+        for r, s, h in itertools.product(range(size + 1), repeat=3):
+            spent = r * cost["RUNNER"] + s * cost["SCOUT"] + h * cost["HEAVY"]
+            if not 1 <= r + s + h <= size or spent > budget:
+                continue
+            # Every penalty is below a Scout's price, so no affordable drone is left unbought.
+            fit = spent - 60 * abs(h - PARAMS["heavies"]) - 40 * max(0, s - (r + 1) // 2) - 40 * (s == 0)
+            if best is None or (fit, r) > best[0]:
+                best = ((fit, r), ["RUNNER"] * r + ["SCOUT"] * s + ["HEAVY"] * h)
+        if best is None:
+            return None
+        return [{"drone_class": c, "home_hub": hubs[i % len(hubs)]} for i, c in enumerate(best[1])]
 
     def __init__(self, config: dict) -> None:
         self.p = dict(PARAMS)
         self.max_ticks = int(config["max_ticks"])
         self.seen: dict[str, float] = {}
+        self.effort = 0
 
     # ---- scoring -------------------------------------------------------------
 
     def _observe(self, state: dict) -> None:
         self.tick = state["tick"]
         self.left = self.max_ticks - self.tick
-        self.fc = Forecast(state)
+        # Pace the search so that no map, however stormy, can run into the CPU limit.
+        self.thrifty = self.effort > self.p["effort"] * (self.tick + 30) / self.max_ticks
+        self.fc = Forecast(state, detours=not self.thrifty)
         self.hubs = state["hubs"]
         self.hub_xy = {h["id"]: (h["x"], h["y"]) for h in self.hubs}
         for o in state["orders"]:
@@ -377,7 +455,8 @@ class SkyFleetController:
         """Best tour from this hub, or from another hub after flying there empty."""
         best = None
         if dock is not None:
-            best = self._best_tour(d, d["x"], d["y"], 0, d["battery"], carried, pools[dock["id"]], dock, self.p["beam"])
+            best = self._best_tour(d, d["x"], d["y"], 0, d["battery"], carried, pools[dock["id"]], dock,
+                                   3 if self.thrifty else self.p["beam"])
             if carried or (best and best.stops and best.wait == 0 and best.score > 4.0):
                 return best
         for h in self.hubs:
@@ -443,6 +522,7 @@ class SkyFleetController:
                 ojob = jobs[other["id"]]
                 if ojob and any(o["id"] in taken for o in ojob.stops):
                     jobs[other["id"]] = self._best_job(other, odock, ocarried, pools)
+        self.effort += self.fc.steps
         return actions
 
     def _continue(self, d: dict, carried: list[dict]) -> dict:

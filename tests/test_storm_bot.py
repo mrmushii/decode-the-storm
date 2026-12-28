@@ -41,11 +41,12 @@ class StormBotTest(unittest.TestCase):
     def test_predicted_flight_matches_engine_in_wind_and_storm(self):
         sc = world([], fleet=("RUNNER",),
                    wind_schedule=[{"tick": 0, "vx": 12.0, "vy": -9.0}, {"tick": 8, "vx": -15.0, "vy": 6.0}],
-                   storms=[{"id": "S", "x": 400.0, "y": 480.0, "vx": 2.0, "vy": 1.0, "radius": 80.0}])
+                   storms=[{"id": "S", "x": 450.0, "y": 520.0, "vx": 2.0, "vy": 1.0, "radius": 300.0}])
         eng = SimulationEngine(sc, record_replay=False)
         obs = eng.get_observation()
         d = obs["drones"][0]
         leg = self.mod.Forecast(obs).fly("RUNNER", d["x"], d["y"], 0, 800.0, 600.0, 20.0, 3.0)
+        self.assertIsNone(leg.via)  # the storm is too wide to skirt
         eng.drones[0]["payload_weight"] = 3.0
         ticks = 0
         while harness.math.hypot(eng.drones[0]["x"] - 800, eng.drones[0]["y"] - 600) > 20.0:
@@ -95,6 +96,30 @@ class StormBotTest(unittest.TestCase):
         self.assertFalse(d["crashed"])
         self.assertGreater(harness.math.hypot(d["x"] - 700, d["y"] - 500), 25)
         self.assertEqual(d["battery"], d["max_battery"])
+
+    def test_draft_is_legal_and_leaves_no_affordable_drone_unbought(self):
+        bot = self.mod.SkyFleetController
+        for budget in (80, 300, 850, 1000, 1100, 2000):
+            with self.subTest(budget):
+                sc = {**harness.random_map(1), "fleet_budget": budget}
+                cfg = SimulationEngine(sc, record_replay=False).get_init_config()
+                draft = bot.select_fleet(bot.__new__(bot), cfg)
+                _, errors = harness.validate_fleet_draft(draft, budget, 14, {h["id"] for h in cfg["hubs"]})
+                self.assertEqual(errors, [])
+                spent = sum(cfg["drone_specs"][d["drone_class"]]["cost"] for d in draft)
+                self.assertTrue(len(draft) == 14 or budget - spent < 80)
+
+    def test_flies_around_active_no_fly_zone(self):
+        nfz = {"id": "Z", "x": 350.0, "y": 505.0, "radius": 80.0, "warn_tick": 0, "start_tick": 0, "end_tick": 239}
+        eng, _ = self.fly(world([order("A", 600, 500, priority="CRITICAL")], no_fly_zones=[nfz]))
+        self.assertEqual(eng._order_map["A"]["status"], "DELIVERED")
+        self.assertEqual(eng.nfz_violations, 0)
+
+    def test_skirts_a_storm_when_the_detour_is_cheaper(self):
+        storm = {"id": "S", "x": 350.0, "y": 520.0, "vx": 0.0, "vy": 0.0, "radius": 90.0}
+        fc = self.mod.Forecast(SimulationEngine(world([], storms=[storm]), record_replay=False).get_observation())
+        leg = fc.fly("SCOUT", 100.0, 500.0, 0, 600.0, 500.0, 20.0)
+        self.assertEqual(leg.load_ticks, leg.ticks)  # no tick spent at the storm's 2.4x drain
 
     def test_hovers_out_the_clock_when_home_is_out_of_reach_before_the_end(self):
         eng = harness.play(self.mod.SkyFleetController, harness.random_map(13))

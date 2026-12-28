@@ -128,11 +128,18 @@ def _job(args) -> dict:
     if params:
         mod.PARAMS.update(params)
     t0 = time.process_time()
-    eng = play(mod.SkyFleetController, scenario)
+    bots = []
+
+    class Watched(mod.SkyFleetController):
+        def __init__(self, config):
+            super().__init__(config)
+            bots.append(self)
+
+    eng = play(Watched, scenario)
     s = eng.get_score()
     c = s["components"]
     return {"map": scenario["id"], "score": s["total_score"], "crash": sum(d["crashed"] for d in eng.drones),
-            "nfz": eng.nfz_violations, "inv": eng.invalid_actions, "cpu": time.process_time() - t0,
+            "nfz": eng.nfz_violations, "inv": eng.invalid_actions, "effort": getattr(bots[0], "effort", 0), "cpu": time.process_time() - t0,
             "deliv": sum(o["status"] == "DELIVERED" for o in eng._all_orders), "total": len(eng._all_orders),
             "comp": {k: round(v, 1) for k, v in c.items() if isinstance(v, (int, float))}}
 
